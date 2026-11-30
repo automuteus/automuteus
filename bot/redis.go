@@ -29,6 +29,8 @@ const GameTimeoutSeconds = rediskey.ActiveGameTimeoutSeconds
 
 type RedisInterface struct {
 	client *redis.Client
+	// locks receives lock timings; nil records nothing. Init points it at server.DefaultMetrics.
+	locks LockMetrics
 }
 
 func (redisInterface *RedisInterface) Init(params interface{}) error {
@@ -40,6 +42,7 @@ func (redisInterface *RedisInterface) Init(params interface{}) error {
 		DB:       0, // use default DB
 	})
 	redisInterface.client = rdb
+	redisInterface.locks = server.DefaultMetrics
 	return nil
 }
 
@@ -98,8 +101,7 @@ type GameStateRequest struct {
 }
 
 func (redisInterface *RedisInterface) LockVoiceChanges(connectCode string, dur time.Duration) lock.Lock {
-	locker := redislock.New(redisInterface.client)
-	lock, err := locker.Obtain(ctx, rediskey.VoiceChangesForGameCodeLock(connectCode), dur, &redislock.Options{
+	lock, err := redisInterface.obtainLock(server.LockVoice, rediskey.VoiceChangesForGameCodeLock(connectCode), dur, &redislock.Options{
 		RetryStrategy: redislock.LimitRetry(redislock.LinearBackoff(time.Millisecond*LinearBackoffMs), MaxRetries),
 		Metadata:      "",
 	})
@@ -110,7 +112,7 @@ func (redisInterface *RedisInterface) LockVoiceChanges(connectCode string, dur t
 		return nil
 	}
 
-	return trackLock(lock, rediskey.VoiceChangesForGameCodeLock(connectCode), dur)
+	return lock
 }
 
 // need at least one of these fields to fetch
@@ -183,9 +185,13 @@ func (redisInterface RedisInterface) GetDiscordGameStateAndLockRetries(gsr GameS
 }
 
 func (redisInterface *RedisInterface) GetDiscordGameStateAndLock(gsr GameStateRequest) (lock.Lock, *GameState) {
-	key := redisInterface.getDiscordGameStateKey(gsr)
-	locker := redislock.New(redisInterface.client)
-	lock, err := locker.Obtain(ctx, key+":lock", time.Millisecond*LockTimeoutMs, &redislock.Options{
+	kind, lockKey := server.LockGameState, redisInterface.getDiscordGameStateKey(gsr)+":lock"
+	if lockKey == ":lock" {
+		// No game resolved. Lock the guild rather than one key shared by every guild, so guilds never wait on each
+		// other; requests in the same guild still take turns, which keeps two /new commands from racing.
+		kind, lockKey = server.LockNoGame, rediskey.NoGameLock(gsr.GuildID)
+	}
+	lock, err := redisInterface.obtainLock(kind, lockKey, time.Millisecond*LockTimeoutMs, &redislock.Options{
 		RetryStrategy: redislock.LimitRetry(redislock.LinearBackoff(time.Millisecond*LinearBackoffMs), MaxRetries),
 		Metadata:      "",
 	})
@@ -196,7 +202,7 @@ func (redisInterface *RedisInterface) GetDiscordGameStateAndLock(gsr GameStateRe
 		return nil, nil
 	}
 
-	return trackLock(lock, key+":lock", time.Millisecond*LockTimeoutMs), redisInterface.getDiscordGameState(gsr, true)
+	return lock, redisInterface.getDiscordGameState(gsr, true)
 }
 
 func (redisInterface *RedisInterface) getDiscordGameState(gsr GameStateRequest, createOnNil bool) *GameState {
@@ -397,8 +403,7 @@ func (redisInterface *RedisInterface) DeleteDiscordGameState(dgs *GameState) {
 	}
 	key := rediskey.ConnectCodeData(guildID, connCode)
 
-	locker := redislock.New(redisInterface.client)
-	lock, err := locker.Obtain(ctx, key+":lock", time.Millisecond*LockTimeoutMs, &redislock.Options{
+	lock, err := redisInterface.obtainLock(server.LockGameState, key+":lock", time.Millisecond*LockTimeoutMs, &redislock.Options{
 		RetryStrategy: redislock.LimitRetry(redislock.LinearBackoff(time.Millisecond*LinearBackoffMs), MaxRetries),
 		Metadata:      "",
 	})
@@ -408,7 +413,7 @@ func (redisInterface *RedisInterface) DeleteDiscordGameState(dgs *GameState) {
 	case err != nil:
 		log.Fatalln(err)
 	default:
-		defer trackLock(lock, key+":lock", time.Millisecond*LockTimeoutMs).Release(ctx)
+		defer lock.Release(ctx)
 	}
 
 	// delete all the pointers to the underlying -actual- discord data
@@ -518,15 +523,14 @@ func (redisInterface *RedisInterface) setUsernameOrUserIDMappings(guildID, key s
 }
 
 func (redisInterface *RedisInterface) LockSnowflake(snowflake string) lock.Lock {
-	locker := redislock.New(redisInterface.client)
-	lock, err := locker.Obtain(ctx, rediskey.SnowflakeLockID(snowflake), time.Millisecond*SnowflakeLockMs, nil)
+	lock, err := redisInterface.obtainLock(server.LockSnowflake, rediskey.SnowflakeLockID(snowflake), time.Millisecond*SnowflakeLockMs, nil)
 	if errors.Is(err, redislock.ErrNotObtained) {
 		return nil
 	} else if err != nil {
 		log.Println(err)
 		return nil
 	}
-	return trackLock(lock, rediskey.SnowflakeLockID(snowflake), time.Millisecond*SnowflakeLockMs)
+	return lock
 }
 
 // Ping reports whether Redis is reachable. It is a readiness check for internal/server.Health.

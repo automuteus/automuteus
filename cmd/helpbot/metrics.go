@@ -5,7 +5,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/collectors"
 )
 
-// metrics are named automuteus_helpbot_* so the Alloy filter that keeps automuteus_* picks them up.
+// Only metrics named in the infra repo's monitoring/values.yaml reach Cockpit, so add any new one there too.
 type metrics struct {
 	registry *prometheus.Registry
 	answers  *prometheus.CounterVec // model, handoff
