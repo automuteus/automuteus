@@ -62,6 +62,38 @@ func TestMetricsRedisLocks(t *testing.T) {
 	}
 }
 
+// A lost or expired lock is rare, and a rate over a counter cannot see the sample that creates the series, so both
+// must already be exported at zero by the time a call site first loses a lock or lets one expire.
+func TestMetricsRedisLocks_RareOutcomesStartAtZero(t *testing.T) {
+	registry := prometheus.NewRegistry()
+	metrics := NewMetrics(registry)
+
+	metrics.RecordLockAttempt(LockGameState, "processPlayer", LockObtained, time.Millisecond)
+
+	families, err := registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	exported := make(map[string]float64)
+	for _, f := range families {
+		for _, metric := range f.Metric {
+			key := f.GetName()
+			for _, label := range metric.Label {
+				key += " " + label.GetValue()
+			}
+			exported[key] = metric.GetCounter().GetValue()
+		}
+	}
+	for _, series := range []string{
+		"automuteus_redis_lock_attempts_total game_state processPlayer contended",
+		"automuteus_redis_lock_expired_total game_state processPlayer",
+	} {
+		if got, ok := exported[series]; !ok || got != 0 {
+			t.Errorf("%s: exported=%v value=%v, want exported at 0", series, ok, got)
+		}
+	}
+}
+
 // counterValues gathers one counter family and returns its values keyed by the value of its single label.
 func counterValues(t *testing.T, registry *prometheus.Registry, family, label string) map[string]float64 {
 	t.Helper()

@@ -366,6 +366,11 @@ func (m *Metrics) RecordGameHandedOver() {
 
 // RecordLockAttempt counts one attempt to take a Redis lock, and for a successful one, how long it waited.
 func (m *Metrics) RecordLockAttempt(kind LockKind, op string, result LockResult, wait time.Duration) {
+	// Export the rare outcomes at zero from a call site's first attempt. A counter that first appears already
+	// incremented shows no increase, so each call site's first lost or expired lock would otherwise go unseen.
+	m.lockAttempts.WithLabelValues(string(kind), op, string(LockContended))
+	m.lockExpired.WithLabelValues(string(kind), op)
+
 	m.lockAttempts.WithLabelValues(string(kind), op, string(result)).Inc()
 	if result == LockObtained {
 		m.lockWait.WithLabelValues(string(kind), op).Observe(wait.Seconds())
