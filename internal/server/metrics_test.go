@@ -12,6 +12,56 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 )
 
+// histogramCount totals the observations across every series of a histogram family.
+func histogramCount(t *testing.T, registry *prometheus.Registry, family string) uint64 {
+	t.Helper()
+	families, err := registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var total uint64
+	for _, f := range families {
+		if f.GetName() != family {
+			continue
+		}
+		for _, metric := range f.Metric {
+			total += metric.GetHistogram().GetSampleCount()
+		}
+	}
+	return total
+}
+
+func TestMetricsRedisLocks(t *testing.T) {
+	registry := prometheus.NewRegistry()
+	metrics := NewMetrics(registry)
+
+	metrics.RecordLockAttempt(LockGameState, "processPlayer", LockObtained, 3*time.Millisecond)
+	metrics.RecordLockAttempt(LockGameState, "processPlayer", LockContended, time.Second)
+	metrics.RecordLockAttempt(LockSnowflake, "slashCommandHandler", LockError, 0)
+	metrics.RecordLockReleased(LockGameState, "processPlayer", 400*time.Millisecond, true)
+	metrics.RecordLockReleased(LockGameState, "processPlayer", time.Millisecond, false)
+
+	for labels, want := range map[[3]string]float64{
+		{"game_state", "processPlayer", "obtained"}:   1,
+		{"game_state", "processPlayer", "contended"}:  1,
+		{"snowflake", "slashCommandHandler", "error"}: 1,
+	} {
+		if got := testutil.ToFloat64(metrics.lockAttempts.WithLabelValues(labels[0], labels[1], labels[2])); got != want {
+			t.Errorf("lock attempts %v = %v, want %v", labels, got, want)
+		}
+	}
+	if got := testutil.ToFloat64(metrics.lockExpired.WithLabelValues("game_state", "processPlayer")); got != 1 {
+		t.Errorf("expired locks = %v, want 1", got)
+	}
+	// only an obtained lock has a wait worth plotting: a contended attempt always waits out its retries
+	if got := histogramCount(t, registry, "automuteus_redis_lock_wait_seconds"); got != 1 {
+		t.Errorf("lock wait observations = %d, want 1", got)
+	}
+	if got := histogramCount(t, registry, "automuteus_redis_lock_hold_seconds"); got != 2 {
+		t.Errorf("lock hold observations = %d, want 2", got)
+	}
+}
+
 // counterValues gathers one counter family and returns its values keyed by the value of its single label.
 func counterValues(t *testing.T, registry *prometheus.Registry, family, label string) map[string]float64 {
 	t.Helper()

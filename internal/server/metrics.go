@@ -93,6 +93,25 @@ const (
 
 var adoptSources = [...]AdoptSource{AdoptAnnounce, AdoptDiscovery, AdoptGuildCreate}
 
+// LockKind is which of the bot's Redis locks an observation is about.
+type LockKind string
+
+const (
+	LockGameState LockKind = "game_state" // guards one game's state blob
+	LockNoGame    LockKind = "no_game"    // a state request that resolved to no game; guards the guild instead
+	LockVoice     LockKind = "voice"      // holds voice-state handling back while a round of mutes is applied
+	LockSnowflake LockKind = "snowflake"  // lets one process handle a Discord event that several received
+)
+
+// LockResult is how one attempt to take a Redis lock ended, after the attempt's own retries.
+type LockResult string
+
+const (
+	LockObtained  LockResult = "obtained"
+	LockContended LockResult = "contended" // still held elsewhere when the retries ran out
+	LockError     LockResult = "error"     // Redis could not be asked
+)
+
 // Metrics holds every Prometheus collector for one bot process, across all of its shards.
 type Metrics struct {
 	workerGuilds     *prometheus.GaugeVec
@@ -116,6 +135,12 @@ type Metrics struct {
 	leaseWaits      prometheus.Counter
 	gamesAdopted    *prometheus.CounterVec
 	gamesHandedOver prometheus.Counter
+
+	// Redis lock activity, by kind of lock and by the function that asked for it. See bot/lock_tracking.go.
+	lockAttempts *prometheus.CounterVec
+	lockWait     *prometheus.HistogramVec
+	lockHold     *prometheus.HistogramVec
+	lockExpired  *prometheus.CounterVec
 }
 
 // DefaultMetrics is shared by the bot and token provider and is registered once per process.
@@ -188,6 +213,24 @@ func NewMetrics(registry prometheus.Registerer) *Metrics {
 			Name: "automuteus_games_handed_over_total",
 			Help: "Games whose consumer lease this process released mid-burst while draining, leaving queued events for a standby.",
 		}),
+		lockAttempts: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "automuteus_redis_lock_attempts_total",
+			Help: "Attempts to take a Redis lock, by kind of lock, the function asking, and result. For snowflake locks, contended is the normal result in the process that loses the event to its twin.",
+		}, []string{"kind", "op", "result"}),
+		lockWait: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Name:    "automuteus_redis_lock_wait_seconds",
+			Help:    "Time spent obtaining a Redis lock, for attempts that obtained it. A contended attempt polls every 100ms.",
+			Buckets: []float64{0.001, 0.005, 0.025, 0.1, 0.25, 0.5, 1, 2.5},
+		}, []string{"kind", "op"}),
+		lockHold: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Name:    "automuteus_redis_lock_hold_seconds",
+			Help:    "Time between obtaining a Redis lock and releasing it. Game state locks expire after 0.25s and snowflake locks after 3s, so holds above those ran unprotected.",
+			Buckets: []float64{0.005, 0.025, 0.1, 0.25, 0.5, 1, 3, 10, 30},
+		}, []string{"kind", "op"}),
+		lockExpired: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "automuteus_redis_lock_expired_total",
+			Help: "Redis locks that had already expired when their holder released them, so another holder may have overwritten the work done under them.",
+		}, []string{"kind", "op"}),
 	}
 
 	// Expose every label combination as zero so absent series read as "nothing happened", not "not scraped".
@@ -215,6 +258,8 @@ func NewMetrics(registry prometheus.Registerer) *Metrics {
 		m.activeGames, m.gamesStarted, m.gamesEnded, m.cleanupFailures,
 		m.leaseLost, m.leaseWaits, m.gamesAdopted, m.gamesHandedOver)
 	registry.MustRegister(m.workerGuilds, m.workerGuildLimit, m.reminders)
+	// The op label is whichever function asked for the lock, so these series appear on first use instead of at zero.
+	registry.MustRegister(m.lockAttempts, m.lockWait, m.lockHold, m.lockExpired)
 	return m
 }
 
@@ -317,6 +362,22 @@ func (m *Metrics) RecordReminder(kind string, action ReminderAction) {
 // RecordGameHandedOver counts a game whose lease this process released mid-burst while draining.
 func (m *Metrics) RecordGameHandedOver() {
 	m.gamesHandedOver.Inc()
+}
+
+// RecordLockAttempt counts one attempt to take a Redis lock, and for a successful one, how long it waited.
+func (m *Metrics) RecordLockAttempt(kind LockKind, op string, result LockResult, wait time.Duration) {
+	m.lockAttempts.WithLabelValues(string(kind), op, string(result)).Inc()
+	if result == LockObtained {
+		m.lockWait.WithLabelValues(string(kind), op).Observe(wait.Seconds())
+	}
+}
+
+// RecordLockReleased records how long a Redis lock was held, and whether it had expired by the time it was released.
+func (m *Metrics) RecordLockReleased(kind LockKind, op string, held time.Duration, expired bool) {
+	m.lockHold.WithLabelValues(string(kind), op).Observe(held.Seconds())
+	if expired {
+		m.lockExpired.WithLabelValues(string(kind), op).Inc()
+	}
 }
 
 func (s AdoptSource) known() AdoptSource {

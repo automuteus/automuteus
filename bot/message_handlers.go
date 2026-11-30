@@ -22,6 +22,19 @@ func (bot *Bot) handleVoiceStateChange(s *discordgo.Session, m *discordgo.VoiceS
 		return
 	}
 
+	gsr := GameStateRequest{
+		GuildID:      m.GuildID,
+		VoiceChannel: m.ChannelID,
+	}
+	// Nearly every voice event is in a channel with no game, where there is nothing to do. Find that out with one
+	// read, before taking any lock: the bot receives these events for every guild it is in.
+	if current, err := bot.store.ReadDiscordGameState(gsr); err != nil {
+		bot.log.Error("failed to read game for voice state change", "guild", m.GuildID, "err", err)
+		return
+	} else if current == nil {
+		return
+	}
+
 	snowFlakeLock := bot.store.LockSnowflake(m.ChannelID + m.UserID + m.SessionID)
 	// couldn't obtain lock; bail bail bail!
 	if snowFlakeLock == nil {
@@ -33,10 +46,6 @@ func (bot *Bot) handleVoiceStateChange(s *discordgo.Session, m *discordgo.VoiceS
 	if settingsErr != nil {
 		bot.log.Error("failed to load guild settings", "guild", m.GuildID, "err", settingsErr)
 		return
-	}
-	gsr := GameStateRequest{
-		GuildID:      m.GuildID,
-		VoiceChannel: m.ChannelID,
 	}
 
 	stateLock, dgs := bot.store.GetDiscordGameStateAndLock(gsr)
