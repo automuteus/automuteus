@@ -3,6 +3,7 @@ package bot
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"time"
 
@@ -90,8 +91,7 @@ func (bot *Bot) handleInteractionCreate(s *discordgo.Session, i *discordgo.Inter
 						pending.commit()
 					}
 				} else {
-					//TODO if this shows up in logs regularly, print more context
-					log.Println("received a nil response, or resp.data was nil")
+					log.Printf("received a nil response, or resp.data was nil: %s", interactionLogContext(i))
 				}
 			} else if resp != nil {
 				err = s.InteractionRespond(i.Interaction, resp)
@@ -587,3 +587,24 @@ func commandAccess(sett *settings.GuildSettings, ownerID string, member *discord
 // settingsPermissions are the Discord permissions that make a member a bot admin. Administrator implies Manage
 // Server, but Discord's computed member permissions already reflect that; both bits are listed for clarity.
 const settingsPermissions = discordgo.PermissionAdministrator | discordgo.PermissionManageServer
+
+// interactionLogContext describes an interaction for log lines: id, type, what triggered it (slash command or
+// component custom ID), who triggered it, and where. The type switch on the raw data keeps malformed interactions
+// (where Type and Data disagree) from panicking on the accessors.
+func interactionLogContext(i *discordgo.InteractionCreate) string {
+	trigger := "unknown"
+	switch data := i.Data.(type) {
+	case discordgo.ApplicationCommandInteractionData:
+		trigger = "/" + data.Name
+	case discordgo.MessageComponentInteractionData:
+		trigger = data.CustomID
+	}
+	user := "<unknown>"
+	if i.Member != nil && i.Member.User != nil {
+		user = i.Member.User.ID
+	} else if i.User != nil {
+		user = i.User.ID
+	}
+	return fmt.Sprintf("interaction=%s type=%s trigger=%q user=%s guild=%s channel=%s",
+		i.ID, i.Type.String(), trigger, user, i.GuildID, i.ChannelID)
+}
