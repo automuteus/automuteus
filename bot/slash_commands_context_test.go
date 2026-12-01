@@ -40,6 +40,14 @@ func TestInteractionLogContext(t *testing.T) {
 				Member:    &discordgo.Member{User: &discordgo.User{ID: "666"}},
 			},
 		}, `interaction=555 type=MessageComponent trigger="color-select" user=666 guild=222 channel=333`},
+		{"command type with component data", &discordgo.InteractionCreate{
+			Interaction: &discordgo.Interaction{
+				ID:   "321",
+				Type: discordgo.InteractionApplicationCommand,
+				Data: discordgo.MessageComponentInteractionData{CustomID: "color-select"},
+				User: &discordgo.User{ID: "888"},
+			},
+		}, `interaction=321 type=ApplicationCommand trigger="color-select" user=888 guild= channel=`},
 		{"unknown user", &discordgo.InteractionCreate{
 			Interaction: &discordgo.Interaction{
 				ID:        "123",
