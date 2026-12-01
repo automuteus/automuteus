@@ -19,7 +19,7 @@ import (
 // These tests pin processPlayer's current behavior from the outside: a PlayerJob goes in through processJob, and the
 // tests assert only on the stored state, the voice requests, and the status message activity that result. They are
 // meant to keep passing unchanged while processPlayer is restructured to do its side effects after releasing the game
-// state lock; the one exception is the stale-refresh test, which pins a known bug.
+// state lock.
 
 const sentinelUserID = "99"
 
@@ -407,10 +407,9 @@ func TestProcessPlayer_Updated(t *testing.T) {
 	}
 }
 
-// TestProcessPlayer_StaleStatusMessageRefresh pins a bug. When the status message is over an hour old, processPlayer
-// refreshes it while still holding the game state lock. The refresh deletes the old message and stores the new one's
-// ID, then processPlayer's own deferred write puts the deleted message's ID back. Moving the refresh after the lock
-// is released should flip the last two assertions.
+// A status message over an hour old is replaced with a new one. processPlayer used to do that while still holding the
+// game's lock: the replacement stored the new message's ID, then processPlayer's own write put the deleted message's
+// ID back, so every later player event replaced the message again.
 func TestProcessPlayer_StaleStatusMessageRefresh(t *testing.T) {
 	s := newPlayerScenario(t, game.LOBBY, func(dgs *GameState) {
 		dgs.GameStateMsg.CreationTimeUnix = time.Now().Add(-2 * time.Hour).Unix()
@@ -435,12 +434,28 @@ func TestProcessPlayer_StaleStatusMessageRefresh(t *testing.T) {
 	if _, ok := st.GameData.PlayerData["alice"]; !ok {
 		t.Error("joined player was lost")
 	}
-	// BUG: the stored message is the deleted one, not the replacement
-	if st.GameStateMsg.MessageID != s.msgID {
-		t.Errorf("stored status message = %q, want the deleted %q (pinned bug)", st.GameStateMsg.MessageID, s.msgID)
+	if st.GameStateMsg.MessageID != replacement.ID {
+		t.Errorf("stored status message = %q, want the replacement %q", st.GameStateMsg.MessageID, replacement.ID)
 	}
-	// BUG: so the next event sees an old message and refreshes again
-	if !st.shouldRefresh() {
-		t.Error("stored state no longer needs a refresh (pinned bug)")
+	if st.shouldRefresh() {
+		t.Error("the stored game still asks for its status message to be replaced")
 	}
+	if !hasField(replacement.Embeds[0].Fields, "alice") {
+		t.Error("the replacement does not list the player who just joined")
+	}
+
+	// the next event edits the replacement; it does not replace it again
+	s.send(game.Player{Action: game.JOINED, Name: "bob", Color: game.Blue})
+	if len(s.deps.discord.deleted) != 1 {
+		t.Errorf("deleted = %v after a second event, want only the first message", s.deps.discord.deleted)
+	}
+}
+
+func hasField(fields []*discordgo.MessageEmbedField, name string) bool {
+	for _, f := range fields {
+		if f != nil && f.Name == name {
+			return true
+		}
+	}
+	return false
 }

@@ -227,6 +227,10 @@ func reminderComponents(r *Reminder, sett *settings.GuildSettings) []discordgo.M
 						ID:    "reminders.dismiss.button",
 						Other: "Hide this for a week",
 					}),
+					// Every button needs an emoji: discordgo 0.27 serializes a missing one as an empty name, which
+					// Discord rejects with COMPONENT_INVALID_EMOJI. Without it every edit of the status message
+					// failed for as long as the reminder was on it.
+					Emoji: discordgo.ComponentEmoji{Name: "🔕"},
 				},
 			},
 		},

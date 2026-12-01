@@ -31,8 +31,8 @@ func addLinkedUser(dgs *GameState, userID, playerName string, alive, currentMute
 	addLinkedUserWithColor(dgs, userID, playerName, game.Red, alive, currentMute, currentDeaf)
 }
 
-// addLinkedUserWithColor is addLinkedUser with an explicit in-game color. Players in one game must have distinct
-// colors for the status embed to be valid, as they always do in a real match.
+// addLinkedUserWithColor is addLinkedUser with an explicit in-game color. Give players in one game distinct colors:
+// two with the same color show as one entry in the status embed.
 func addLinkedUserWithColor(dgs *GameState, userID, playerName string, color int, alive, currentMute, currentDeaf bool) {
 	dgs.GameData.PlayerData[playerName] = amongus.PlayerData{Color: color, Name: playerName, IsAlive: alive}
 	dgs.UserData[userID] = UserData{

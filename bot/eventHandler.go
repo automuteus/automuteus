@@ -470,7 +470,16 @@ func (bot *Bot) processPlayer(sett *settings.GuildSettings, player game.Player, 
 		}
 		dgs.Linked = true
 
-		defer bot.store.SetDiscordGameState(dgs, lock)
+		// The status message is updated only once the game is saved and its lock released. A message over an hour
+		// old is replaced, which takes this same lock: asked for under it, the replacement waited for the lock to
+		// expire, and then had the new message's ID overwritten by the older copy of the game saved here.
+		updateStatus := false
+		defer func() {
+			bot.store.SetDiscordGameState(dgs, lock)
+			if updateStatus {
+				bot.DispatchRefreshOrEdit(dgs, dgsRequest, sett)
+			}
+		}()
 
 		if player.Disconnected || player.Action == game.LEFT {
 			// the departing player is whoever is linked to them; pairing here would link someone to a player who
@@ -491,7 +500,7 @@ func (bot *Bot) processPlayer(sett *settings.GuildSettings, player game.Player, 
 
 			// only update the message if we're not in the tasks phase (info leaks)
 			if dgs.GameData.GetPhase() != game.TASKS {
-				bot.DispatchRefreshOrEdit(dgs, dgsRequest, sett)
+				updateStatus = true
 			}
 
 			return true, userID, dgs, err
@@ -502,20 +511,20 @@ func (bot *Bot) processPlayer(sett *settings.GuildSettings, player game.Player, 
 			gl.Info("player joined", "player", player.Name, "color", player.Color)
 			var userID string
 			userID, err = bot.pairPlayer(dgs, data)
-			bot.DispatchRefreshOrEdit(dgs, dgsRequest, sett)
+			updateStatus = true
 			return true, userID, dgs, err
 		case updated:
 			var userID string
 			userID, err = bot.pairPlayer(dgs, data)
 			if isAliveUpdated && dgs.GameData.GetPhase() == game.TASKS {
 				if sett.GetUnmuteDeadDuringTasks() || player.Action == game.EXILED {
-					bot.DispatchRefreshOrEdit(dgs, dgsRequest, sett)
+					updateStatus = true
 					return true, userID, dgs, err
 				}
 				gl.Debug("skipping status message update during tasks; would leak info", "player", player.Name)
 				return false, userID, dgs, err
 			}
-			bot.DispatchRefreshOrEdit(dgs, dgsRequest, sett)
+			updateStatus = true
 			if player.Action == game.EXILED {
 				return false, userID, dgs, err // don't apply a mute to this player
 			}
