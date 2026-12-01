@@ -74,9 +74,16 @@ func TestProcessJob_LobbyToTasks_StartsMatchAndMutesLinkedPlayers(t *testing.T) 
 		t.Errorf("map/region = %v/%v, want nil/nil without a lobby event", g.PlayMap, g.Region)
 	}
 
-	// the configured lobby->tasks delay was honored (without actually sleeping)
+	// the configured lobby->tasks delay was honored (without actually sleeping). The status edit's worker records
+	// its own delay too, if it gets going before this check.
 	wantDelay := time.Second * time.Duration(sett.GetDelay(game.LOBBY, game.TASKS))
-	if slept := deps.slept(); len(slept) != 1 || slept[0] != wantDelay {
+	var slept []time.Duration
+	for _, d := range deps.slept() {
+		if d != time.Second*DeferredEditSeconds {
+			slept = append(slept, d)
+		}
+	}
+	if len(slept) != 1 || slept[0] != wantDelay {
 		t.Fatalf("sleeps = %v, want [%v]", slept, wantDelay)
 	}
 
