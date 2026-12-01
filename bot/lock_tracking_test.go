@@ -265,6 +265,10 @@ type lockSpyStore struct {
 	released      int
 	voiceLocks    int
 	voiceReleased int
+	// held is how many state locks are out right now, and maxHeld the most there ever were. A real lock is exclusive:
+	// asking for it while it is held waits for the holder's to expire.
+	held    int
+	maxHeld int
 	// voiceBusy makes every voice lock attempt fail, as when another process holds it
 	voiceBusy bool
 }
@@ -288,12 +292,19 @@ func (s *lockSpyStore) LockVoiceChanges(string, time.Duration) lock.Lock {
 	return spyVoiceLock{s}
 }
 
-type spyLock struct{ store *lockSpyStore }
+type spyLock struct {
+	store *lockSpyStore
+	done  bool
+}
 
-func (l spyLock) Release(context.Context) error {
+func (l *spyLock) Release(context.Context) error {
 	l.store.mu.Lock()
 	defer l.store.mu.Unlock()
 	l.store.released++
+	if !l.done {
+		l.done = true
+		l.store.held--
+	}
 	return nil
 }
 
@@ -307,9 +318,13 @@ func (s *lockSpyStore) LockSnowflake(snowflake string) lock.Lock {
 func (s *lockSpyStore) GetDiscordGameStateAndLock(gsr GameStateRequest) (lock.Lock, *GameState) {
 	s.mu.Lock()
 	s.stateLocks++
+	s.held++
+	if s.held > s.maxHeld {
+		s.maxHeld = s.held
+	}
 	s.mu.Unlock()
 	_, dgs := s.GameStateStore.GetDiscordGameStateAndLock(gsr)
-	return spyLock{s}, dgs
+	return &spyLock{store: s}, dgs
 }
 
 // SetDiscordGameState releases the lock like the Redis store does; the in-memory store ignores it.
@@ -540,5 +555,27 @@ func TestRefreshGameStateMessage_NoGameReleasesItsLock(t *testing.T) {
 	}
 	if spy.stateLocks != 1 || spy.released != 1 {
 		t.Errorf("took %d state locks and released %d, want 1 and 1", spy.stateLocks, spy.released)
+	}
+}
+
+// Replacing a status message takes the game's lock. processPlayer used to ask for the replacement while holding that
+// lock itself, so in production each one sat for 250ms until processPlayer's lock expired under it.
+func TestProcessPlayer_ReplacesAStaleStatusMessageOnlyAfterReleasingTheLock(t *testing.T) {
+	s := newPlayerScenario(t, game.LOBBY, func(dgs *GameState) {
+		dgs.GameStateMsg.CreationTimeUnix = time.Now().Add(-2 * time.Hour).Unix()
+	})
+	spy := &lockSpyStore{GameStateStore: s.deps.store}
+	s.bot.store = spy
+
+	s.send(game.Player{Action: game.JOINED, Name: "alice", Color: game.Red})
+
+	if len(s.deps.discord.deleted) != 1 {
+		t.Fatalf("deleted = %v, want the stale status message replaced", s.deps.discord.deleted)
+	}
+	if spy.maxHeld != 1 {
+		t.Errorf("%d game locks were held at once, want 1: the replacement asked for a lock its caller still held", spy.maxHeld)
+	}
+	if spy.held != 0 {
+		t.Errorf("%d game locks were never released", spy.held)
 	}
 }
