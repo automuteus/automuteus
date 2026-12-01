@@ -28,11 +28,27 @@ func (bot *Bot) handleVoiceStateChange(s *discordgo.Session, m *discordgo.VoiceS
 	}
 	// Nearly every voice event is in a channel with no game, where there is nothing to do. Find that out with one
 	// read, before taking any lock: the bot receives these events for every guild it is in.
-	if current, err := bot.store.ReadDiscordGameState(gsr); err != nil {
+	current, err := bot.store.ReadDiscordGameState(gsr)
+	if err != nil {
 		bot.log.Error("failed to read game for voice state change", "guild", m.GuildID, "err", err)
 		return
 	} else if current == nil {
 		return
+	}
+
+	sett, settingsErr := bot.settings.LoadGuildSettings(ctx, m.GuildID)
+	if settingsErr != nil {
+		bot.log.Error("failed to load guild settings", "guild", m.GuildID, "err", settingsErr)
+		return
+	}
+
+	// Nearly every event in a game's channel needs nothing either: most are Discord reporting the mutes the bot
+	// just applied, one per player, right when the game's locks are busiest. Settle those from the same read. A
+	// user the game has not seen yet still goes on, to be added under the lock.
+	if userData, err := current.GetUser(m.UserID); err == nil {
+		if _, _, needed := voiceCorrection(current, sett, userData, m); !needed {
+			return
+		}
 	}
 
 	snowFlakeLock := bot.store.LockSnowflake(m.ChannelID + m.UserID + m.SessionID)
@@ -42,26 +58,12 @@ func (bot *Bot) handleVoiceStateChange(s *discordgo.Session, m *discordgo.VoiceS
 	}
 	defer snowFlakeLock.Release(ctx)
 
-	sett, settingsErr := bot.settings.LoadGuildSettings(ctx, m.GuildID)
-	if settingsErr != nil {
-		bot.log.Error("failed to load guild settings", "guild", m.GuildID, "err", settingsErr)
-		return
-	}
-
 	stateLock, dgs := bot.store.GetDiscordGameStateAndLock(gsr)
 	if stateLock == nil {
 		return
 	}
 	defer stateLock.Release(ctx)
 	gl := bot.gameLog(GameStateRequest{GuildID: m.GuildID, ConnectCode: dgs.ConnectCode, VoiceChannel: m.ChannelID})
-
-	var voiceLock lock.Lock
-	if dgs.ConnectCode != "" {
-		voiceLock = bot.store.LockVoiceChanges(dgs.ConnectCode, time.Second)
-		if voiceLock == nil {
-			return
-		}
-	}
 
 	g, err := bot.guilds.Guild(dgs.GuildID)
 
@@ -76,27 +78,18 @@ func (bot *Bot) handleVoiceStateChange(s *discordgo.Session, m *discordgo.VoiceS
 		userData, _ = dgs.checkCacheAndAddUser(g, s, m.UserID)
 	}
 
-	tracked := m.ChannelID != "" && dgs.VoiceChannel == m.ChannelID
-
-	auData, found := dgs.LinkedPlayer(userData)
-
-	var isAlive bool
-
-	// only actually tracked if we're in a tracked channel AND linked to a player
-	if !sett.GetMuteSpectator() {
-		tracked = tracked && found
-		isAlive = auData.IsAlive
-	} else {
-		if !found {
-			// we just assume the spectator is dead
-			isAlive = false
-		} else {
-			isAlive = auData.IsAlive
+	// the game may have moved on since the read above, so decide again on what the lock returned
+	if mute, deaf, needed := voiceCorrection(dgs, sett, userData, m); needed {
+		// Taken only once there is a change to issue, and handed to ModifyUsers, which releases it. Taking it for
+		// every event and leaving it to expire kept it busy for a second at a time, with nothing being changed.
+		var voiceLock lock.Lock
+		if dgs.Running {
+			voiceLock = bot.store.LockVoiceChanges(dgs.ConnectCode, time.Second)
+			if voiceLock == nil {
+				return
+			}
 		}
-	}
-	mute, deaf := sett.GetVoiceState(isAlive, tracked, dgs.GameData.GetPhase())
-	// check the userdata is linked here to not accidentally undeafen music bots, for example
-	if found && (userData.ShouldBeDeaf != deaf || userData.ShouldBeMute != mute) && (mute != m.Mute || deaf != m.Deaf) {
+
 		userData.SetShouldBeMuteDeaf(mute, deaf)
 
 		dgs.UpdateUserData(m.UserID, userData)
@@ -121,6 +114,33 @@ func (bot *Bot) handleVoiceStateChange(s *discordgo.Session, m *discordgo.VoiceS
 		}
 	}
 	bot.store.SetDiscordGameState(dgs, stateLock)
+}
+
+// voiceCorrection works out the mute/deafen state the user in a voice event should be in, and whether the event shows
+// them out of it. It only reads the game, so it answers the same on a plain read as under the game's lock.
+func voiceCorrection(dgs *GameState, sett *settings.GuildSettings, userData UserData, m *discordgo.VoiceStateUpdate) (mute, deaf, needed bool) {
+	tracked := m.ChannelID != "" && dgs.VoiceChannel == m.ChannelID
+
+	auData, found := dgs.LinkedPlayer(userData)
+
+	var isAlive bool
+
+	// only actually tracked if we're in a tracked channel AND linked to a player
+	if !sett.GetMuteSpectator() {
+		tracked = tracked && found
+		isAlive = auData.IsAlive
+	} else {
+		if !found {
+			// we just assume the spectator is dead
+			isAlive = false
+		} else {
+			isAlive = auData.IsAlive
+		}
+	}
+	mute, deaf = sett.GetVoiceState(isAlive, tracked, dgs.GameData.GetPhase())
+	// check the userdata is linked here to not accidentally undeafen music bots, for example
+	needed = found && (userData.ShouldBeDeaf != deaf || userData.ShouldBeMute != mute) && (mute != m.Mute || deaf != m.Deaf)
+	return mute, deaf, needed
 }
 
 func (bot *Bot) handleGameStartMessage(guildID, textChannelID, voiceChannelID, userID string, sett *settings.GuildSettings, g *discordgo.Guild, connCode string) {

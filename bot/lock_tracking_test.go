@@ -14,6 +14,7 @@ import (
 	"github.com/automuteus/automuteus/v8/internal/server"
 	"github.com/automuteus/automuteus/v8/pkg/game"
 	"github.com/automuteus/automuteus/v8/pkg/lock"
+	"github.com/automuteus/automuteus/v8/pkg/premium"
 	"github.com/automuteus/automuteus/v8/pkg/rediskey"
 	"github.com/bwmarrin/discordgo"
 	"github.com/go-redis/redis/v8"
@@ -255,13 +256,36 @@ func TestLockCaller_NamesTheFunctionOutsideTheStore(t *testing.T) {
 	}
 }
 
-// lockSpyStore counts the locks handlers ask a store for, and how many of the state locks came back.
+// lockSpyStore counts the locks handlers ask a store for, and how many of the state and voice locks came back.
 type lockSpyStore struct {
 	GameStateStore
-	mu         sync.Mutex
-	snowflakes int
-	stateLocks int
-	released   int
+	mu            sync.Mutex
+	snowflakes    int
+	stateLocks    int
+	released      int
+	voiceLocks    int
+	voiceReleased int
+	// voiceBusy makes every voice lock attempt fail, as when another process holds it
+	voiceBusy bool
+}
+
+type spyVoiceLock struct{ store *lockSpyStore }
+
+func (l spyVoiceLock) Release(context.Context) error {
+	l.store.mu.Lock()
+	defer l.store.mu.Unlock()
+	l.store.voiceReleased++
+	return nil
+}
+
+func (s *lockSpyStore) LockVoiceChanges(string, time.Duration) lock.Lock {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.voiceLocks++
+	if s.voiceBusy {
+		return nil
+	}
+	return spyVoiceLock{s}
 }
 
 type spyLock struct{ store *lockSpyStore }
@@ -302,6 +326,13 @@ func voiceEvent(channelID, userID string) *discordgo.VoiceStateUpdate {
 	}}
 }
 
+// voiceEventWith is voiceEvent for a user Discord reports as server muted and deafened as given.
+func voiceEventWith(channelID, userID string, mute, deaf bool) *discordgo.VoiceStateUpdate {
+	m := voiceEvent(channelID, userID)
+	m.Mute, m.Deaf = mute, deaf
+	return m
+}
+
 // The bot hears every voice event in every guild it is in, and nearly all of them are in channels with no game.
 func TestHandleVoiceStateChange_NoGameTakesNoLocks(t *testing.T) {
 	bot, deps := newTestBot(t)
@@ -321,21 +352,162 @@ func TestHandleVoiceStateChange_NoGameTakesNoLocks(t *testing.T) {
 	}
 }
 
-func TestHandleVoiceStateChange_GameInChannelStillLocks(t *testing.T) {
+// After the bot mutes a round of players, Discord reports each of those mutes back as a voice event. In production
+// all but a handful of a game's voice events were these, and each one took the game's locks to change nothing.
+func TestHandleVoiceStateChange_EventThatNeedsNothingTakesNoLocks(t *testing.T) {
 	bot, deps := newTestBot(t)
+	mute, deaf := deps.settings.GetVoiceState(true, true, game.TASKS)
 	dgs := runningGame(deps, game.TASKS, inChannel("10", trackedChannel))
-	addLinkedUser(dgs, "10", "alice", true, true, true)
+	addLinkedUser(dgs, "10", "alice", true, mute, deaf)
+	addUnlinkedUser(dgs, "20", false, false) // a music bot: known to the game, linked to no player
 	deps.store.put(dgs)
 	spy := &lockSpyStore{GameStateStore: deps.store}
 	bot.store = spy
 
-	bot.handleVoiceStateChange(nil, voiceEvent(trackedChannel, "10"))
+	bot.handleVoiceStateChange(nil, voiceEventWith(trackedChannel, "10", mute, deaf)) // Discord confirming the bot's mute
+	bot.handleVoiceStateChange(nil, voiceEventWith(trackedChannel, "10", !mute, !deaf))
+	bot.handleVoiceStateChange(nil, voiceEvent(trackedChannel, "20"))
 
-	if spy.snowflakes != 1 || spy.stateLocks != 1 {
-		t.Errorf("took %d snowflake and %d state locks, want 1 of each for a voice event in a game's channel", spy.snowflakes, spy.stateLocks)
+	if spy.snowflakes != 0 || spy.stateLocks != 0 || spy.voiceLocks != 0 {
+		t.Errorf("took %d snowflake, %d state and %d voice locks for events that change nothing",
+			spy.snowflakes, spy.stateLocks, spy.voiceLocks)
+	}
+	if reqs := deps.voice.all(); len(reqs) != 0 {
+		t.Errorf("issued voice changes: %+v", reqs)
+	}
+}
+
+func TestHandleVoiceStateChange_CorrectionTakesEachLockOnceAndReleasesIt(t *testing.T) {
+	bot, deps := newTestBot(t)
+	dgs := runningGame(deps, game.TASKS, inChannel("10", trackedChannel))
+	addLinkedUser(dgs, "10", "alice", true, true, true)
+	addLinkedUser(dgs, "11", "bob", true, false, false) // linked, joining the tracked channel mid-round
+	deps.store.put(dgs)
+	spy := &lockSpyStore{GameStateStore: deps.store}
+	bot.store = spy
+
+	bot.handleVoiceStateChange(nil, voiceEvent(trackedChannel, "11"))
+
+	if reqs := deps.voice.all(); len(reqs) != 1 {
+		t.Fatalf("voice requests = %+v, want one change for bob", reqs)
+	}
+	if spy.snowflakes != 1 || spy.stateLocks != 1 || spy.voiceLocks != 1 {
+		t.Errorf("took %d snowflake, %d state and %d voice locks, want 1 of each", spy.snowflakes, spy.stateLocks, spy.voiceLocks)
 	}
 	if spy.released == 0 {
 		t.Error("the game's state lock was never released")
+	}
+	if spy.voiceReleased != 1 {
+		t.Errorf("the voice lock was released %d times, want 1", spy.voiceReleased)
+	}
+}
+
+// Someone the game has never seen has to be added to it, which needs the game's lock but changes nobody's voice.
+func TestHandleVoiceStateChange_NewUserIsAddedWithoutTheVoiceLock(t *testing.T) {
+	bot, deps := newTestBot(t)
+	dgs := runningGame(deps, game.TASKS, inChannel("10", trackedChannel))
+	addLinkedUser(dgs, "10", "alice", true, true, true)
+	deps.store.put(dgs)
+	if err := deps.guilds.MemberAdd(&discordgo.Member{GuildID: scenarioGuild, User: &discordgo.User{ID: "12", Username: "carol"}}); err != nil {
+		t.Fatal(err)
+	}
+	spy := &lockSpyStore{GameStateStore: deps.store}
+	bot.store = spy
+
+	bot.handleVoiceStateChange(nil, voiceEvent(trackedChannel, "12"))
+
+	if _, err := deps.store.get().GetUser("12"); err != nil {
+		t.Errorf("the new user was not added to the game: %v", err)
+	}
+	if spy.stateLocks != 1 || spy.released == 0 {
+		t.Errorf("took %d state locks and released %d, want the game locked once and released", spy.stateLocks, spy.released)
+	}
+	if spy.voiceLocks != 0 {
+		t.Errorf("took %d voice locks to add a user", spy.voiceLocks)
+	}
+
+	// now that the game knows them, the same event settles without a lock
+	bot.handleVoiceStateChange(nil, voiceEvent(trackedChannel, "12"))
+	if spy.stateLocks != 1 {
+		t.Errorf("took %d state locks, want no more once the user is known", spy.stateLocks)
+	}
+}
+
+// A correction that cannot get the voice lock is dropped whole: recording the intent without issuing the change would
+// make every later event for that user look already handled.
+func TestHandleVoiceStateChange_BusyVoiceLockLeavesTheGameUntouched(t *testing.T) {
+	bot, deps := newTestBot(t)
+	dgs := runningGame(deps, game.TASKS, inChannel("10", trackedChannel))
+	addLinkedUser(dgs, "10", "alice", true, true, true)
+	addLinkedUser(dgs, "11", "bob", true, false, false)
+	deps.store.put(dgs)
+	spy := &lockSpyStore{GameStateStore: deps.store, voiceBusy: true}
+	bot.store = spy
+
+	bot.handleVoiceStateChange(nil, voiceEvent(trackedChannel, "11"))
+
+	if reqs := deps.voice.all(); len(reqs) != 0 {
+		t.Errorf("issued voice changes without the voice lock: %+v", reqs)
+	}
+	if u, _ := deps.store.get().GetUser("11"); u.ShouldBeMute || u.ShouldBeDeaf {
+		t.Errorf("recorded an intent that was never issued: %+v", u)
+	}
+	if spy.stateLocks != 1 || spy.released == 0 {
+		t.Errorf("took %d state locks and released %d, want the game locked once and released", spy.stateLocks, spy.released)
+	}
+}
+
+// Most rounds change nobody: a repeated phase, or a player event that leaves everyone as they were.
+func TestHandleTrackedMembers_RoundWithNoChangesTakesNoVoiceLock(t *testing.T) {
+	bot, deps := newTestBot(t)
+	mute, deaf := deps.settings.GetVoiceState(true, true, game.TASKS)
+	dgs := runningGame(deps, game.TASKS, inChannel("10", trackedChannel))
+	addLinkedUser(dgs, "10", "alice", true, mute, deaf)
+	deps.store.put(dgs)
+	spy := &lockSpyStore{GameStateStore: deps.store}
+	bot.store = spy
+
+	bot.handleTrackedMembers(deps.settings, premium.FreeTier, 2, NoPriority, GameStateRequest{GuildID: scenarioGuild, ConnectCode: scenarioConnectCode})
+
+	if reqs := deps.voice.all(); len(reqs) != 0 {
+		t.Fatalf("voice requests = %+v, want none: the test needs a round with nothing to change", reqs)
+	}
+	if spy.voiceLocks != 0 {
+		t.Errorf("took %d voice locks for a round with no changes", spy.voiceLocks)
+	}
+}
+
+func TestHandleTrackedMembers_RoundWithChangesReleasesTheVoiceLock(t *testing.T) {
+	// alice is alive and bob is dead, so each priority splits the round differently; each split releases the lock
+	// in its own branch
+	for name, tc := range map[string]struct {
+		priority HandlePriority
+		bobAlive bool
+		requests int
+	}{
+		"all at once":          {NoPriority, false, 1},
+		"alive first":          {AlivePriority, false, 2},
+		"dead first":           {DeadPriority, false, 2},
+		"everyone is priority": {AlivePriority, true, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			bot, deps := newTestBot(t)
+			dgs := runningGame(deps, game.DISCUSS, inChannel("10", trackedChannel), inChannel("11", trackedChannel))
+			addLinkedUser(dgs, "10", "alice", true, true, true)
+			addLinkedUserWithColor(dgs, "11", "bob", game.Blue, tc.bobAlive, !tc.bobAlive, true)
+			deps.store.put(dgs)
+			spy := &lockSpyStore{GameStateStore: deps.store}
+			bot.store = spy
+
+			bot.handleTrackedMembers(deps.settings, premium.FreeTier, 0, tc.priority, GameStateRequest{GuildID: scenarioGuild, ConnectCode: scenarioConnectCode})
+
+			if reqs := deps.voice.all(); len(reqs) != tc.requests {
+				t.Fatalf("voice requests = %+v, want %d", reqs, tc.requests)
+			}
+			if spy.voiceLocks != 1 || spy.voiceReleased != 1 {
+				t.Errorf("took %d voice locks and released %d, want 1 and 1", spy.voiceLocks, spy.voiceReleased)
+			}
+		})
 	}
 }
 

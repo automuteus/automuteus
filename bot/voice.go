@@ -152,15 +152,15 @@ func computeVoiceChanges(dgs *GameState, sett *settings.GuildSettings, voiceStat
 func (bot *Bot) handleTrackedMembers(sett *settings.GuildSettings, premTier premium.Tier, delay int, handlePriority HandlePriority, gsr GameStateRequest) *Reminder {
 
 	gl := bot.gameLog(gsr)
-	lock, dgs := bot.store.GetDiscordGameStateAndLock(gsr)
-	for lock == nil {
-		lock, dgs = bot.store.GetDiscordGameStateAndLock(gsr)
+	stateLock, dgs := bot.store.GetDiscordGameStateAndLock(gsr)
+	for stateLock == nil {
+		stateLock, dgs = bot.store.GetDiscordGameStateAndLock(gsr)
 	}
 
 	g, err := bot.guilds.Guild(dgs.GuildID)
 
 	if err != nil || g == nil {
-		lock.Release(ctx)
+		stateLock.Release(ctx)
 		return nil
 	}
 
@@ -174,9 +174,15 @@ func (bot *Bot) handleTrackedMembers(sett *settings.GuildSettings, premTier prem
 	users, priorityRequests := computeVoiceChanges(dgs, sett, g.VoiceStates, handlePriority)
 
 	// we relinquish the lock while we wait
-	bot.store.SetDiscordGameState(dgs, lock)
+	bot.store.SetDiscordGameState(dgs, stateLock)
 
-	voiceLock := bot.store.LockVoiceChanges(dgs.ConnectCode, time.Second*time.Duration(delay+1))
+	// Only a round with changes takes the voice lock: every branch below that issues them releases it, and a round
+	// with none used to leave it held until it expired, for nothing.
+	apply := dgs.Running && len(users) > 0
+	var voiceLock lock.Lock
+	if apply {
+		voiceLock = bot.store.LockVoiceChanges(dgs.ConnectCode, time.Second*time.Duration(delay+1))
+	}
 
 	if delay > 0 {
 		gl.Info("waiting before applying voice changes", "delay_seconds", delay, "changes", len(users))
@@ -185,7 +191,7 @@ func (bot *Bot) handleTrackedMembers(sett *settings.GuildSettings, premTier prem
 
 	// players hear the priority and remaining batches as one round of mutes, so they're judged together
 	var round task.ModifyResult
-	if dgs.Running && len(users) > 0 {
+	if apply {
 		gl.Info("applying voice changes", "changes", len(users), "priority", priorityRequests, "phase", game.PhaseNames[dgs.GameData.GetPhase()])
 		if priorityRequests > 0 {
 			req := task.UserModifyRequest{
