@@ -273,6 +273,79 @@ func TestProcessPlayer_UnmuteFailureReportsToStatusChannel(t *testing.T) {
 	}
 }
 
+// Unmuting a player who left is a Discord call: in production half of them took over 258ms, and one in a hundred over
+// six seconds, while the game's lock lasts 250ms. processPlayer used to make the call under that lock, with the leave
+// not yet saved, so the lock ran out on six of every ten.
+func TestProcessPlayer_LeaverUnmutedAfterGameSavedAndLockReleased(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		disconnected bool
+	}{{"left", false}, {"disconnected", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newPlayerScenario(t, game.TASKS, func(dgs *GameState) { addLinkedUser(dgs, "10", "alice", true, true, true) })
+			spy := &lockSpyStore{GameStateStore: s.deps.store}
+			s.bot.store = spy
+
+			unmutes, locksHeld, leaveSaved := 0, 0, false
+			s.deps.voice.onModify = func(req task.UserModifyRequest) {
+				if _, ok := findChange(req.Users, 10); !ok {
+					return
+				}
+				unmutes++
+				spy.mu.Lock()
+				locksHeld = spy.held
+				spy.mu.Unlock()
+				_, stillPlaying := s.state().GameData.PlayerData["alice"]
+				leaveSaved = !stillPlaying
+			}
+
+			s.send(game.Player{Action: game.LEFT, Name: "alice", Color: game.Red, Disconnected: tc.disconnected})
+
+			if unmutes != 1 {
+				t.Fatalf("the leaver was unmuted %d times, want once", unmutes)
+			}
+			if locksHeld != 0 {
+				t.Error("the leaver was unmuted with the game's lock held")
+			}
+			if !leaveSaved {
+				t.Error("the leaver was unmuted before the game was saved without them")
+			}
+		})
+	}
+}
+
+// What an expired lock costs: the next handler to take it reads the game as it was before the leave, and whatever it
+// saves is overwritten when processPlayer saves its own copy. Here that is someone linking themselves to a player.
+func TestProcessPlayer_ChangeSavedDuringLeaverUnmuteSurvives(t *testing.T) {
+	s := newPlayerScenario(t, game.LOBBY, func(dgs *GameState) {
+		addLinkedUser(dgs, "10", "alice", true, true, true)
+		addDiscordUser(dgs, "11", "someone_else")
+		dgs.GameData.PlayerData["bob"] = amongus.PlayerData{Color: game.Blue, Name: "bob", IsAlive: true}
+	})
+	s.deps.voice.onModify = func(req task.UserModifyRequest) {
+		if _, ok := findChange(req.Users, 10); !ok {
+			return
+		}
+		// the unmute has outlasted the lock, so this handler gets it
+		lock, dgs := s.bot.store.GetDiscordGameStateAndLock(s.gsr)
+		bob, _ := dgs.GameData.GetByName("bob")
+		if linked := dgs.AttemptPairingByUserIDs(bob, map[string]interface{}{"11": struct{}{}}); linked != "11" {
+			t.Errorf("linked %q to bob, want 11", linked)
+		}
+		s.bot.store.SetDiscordGameState(dgs, lock)
+	}
+
+	s.send(game.Player{Action: game.LEFT, Name: "alice", Color: game.Red})
+
+	st := s.state()
+	if got := st.UserData["11"].InGameName; got != "bob" {
+		t.Errorf("user 11 linked to %q, want bob: the link saved during the unmute was overwritten", got)
+	}
+	if _, ok := st.GameData.PlayerData["alice"]; ok {
+		t.Error("departed player's data was kept")
+	}
+}
+
 func TestProcessPlayer_Joined(t *testing.T) {
 	cases := []struct {
 		name string

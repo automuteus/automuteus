@@ -460,8 +460,9 @@ func getWinners(dgs GameState, gameOver game.Gameover) []winnerRecord {
 	return winners
 }
 
-func (bot *Bot) processPlayer(sett *settings.GuildSettings, player game.Player, dgsRequest GameStateRequest, premTier premium.Tier) (bool, string, *GameState, error) {
-	var err error
+// processPlayer applies a player event to the game. It reports whether tracked members now need handling, the Discord
+// user the player is linked to, the game as it was saved, and any error from pairing the player or unmuting a leaver.
+func (bot *Bot) processPlayer(sett *settings.GuildSettings, player game.Player, dgsRequest GameStateRequest, premTier premium.Tier) (handleTracked bool, userID string, saved *GameState, err error) {
 	gl := bot.gameLog(dgsRequest)
 	if player.Name != "" {
 		lock, dgs := bot.store.GetDiscordGameStateAndLock(dgsRequest)
@@ -470,12 +471,20 @@ func (bot *Bot) processPlayer(sett *settings.GuildSettings, player game.Player, 
 		}
 		dgs.Linked = true
 
-		// The status message is updated only once the game is saved and its lock released. A message over an hour
-		// old is replaced, which takes this same lock: asked for under it, the replacement waited for the lock to
-		// expire, and then had the new message's ID overwritten by the older copy of the game saved here.
+		// Discord is called only once the game is saved and its lock released: the lock lasts 250ms, and a call that
+		// outlasts it lets another handler take the lock, read the game from before this event, and have what it saves
+		// overwritten by the copy saved here.
+		//
+		// That goes for the status message too. One over an hour old is replaced, which takes this same lock: asked
+		// for under it, the replacement waited for the lock to expire, and then lost the new message's ID the same way.
 		updateStatus := false
+		unmuteUserID := ""
 		defer func() {
 			bot.store.SetDiscordGameState(dgs, lock)
+			if unmuteUserID != "" {
+				// the result is named so that this failure still reaches the caller, which reports it to the channel
+				err = bot.applyToSingle(dgs, premTier, unmuteUserID, false, false)
+			}
 			if updateStatus {
 				bot.DispatchRefreshOrEdit(dgs, dgsRequest, sett)
 			}
@@ -486,15 +495,14 @@ func (bot *Bot) processPlayer(sett *settings.GuildSettings, player game.Player, 
 			// is gone. A player who merely left stays linked, so they're relinked if they rejoin under the same name,
 			// or under any name with the same Friend Code
 			departing := amongus.PlayerData{Name: player.Name, FriendCode: player.FriendCode}
-			userID := dgs.LinkedUserID(departing)
+			userID = dgs.LinkedUserID(departing)
 			if player.Disconnected {
 				gl.Info("player disconnected; purging player data", "player", player.Name)
 				dgs.ClearPlayerDataByPlayer(departing)
 			}
-			// once their player data is cleared, no other voice path will touch them, so unmute them here
-			if userID != "" {
-				err = bot.applyToSingle(dgs, premTier, userID, false, false)
-			}
+			// once their player data is cleared, no other voice path will touch them, so they're unmuted once the
+			// game is saved
+			unmuteUserID = userID
 
 			dgs.GameData.ClearPlayerData(player.Name)
 
@@ -503,18 +511,16 @@ func (bot *Bot) processPlayer(sett *settings.GuildSettings, player game.Player, 
 				updateStatus = true
 			}
 
-			return true, userID, dgs, err
+			return true, userID, dgs, nil
 		}
 		updated, isAliveUpdated, data := dgs.GameData.UpdatePlayer(player)
 		switch {
 		case player.Action == game.JOINED:
 			gl.Info("player joined", "player", player.Name, "color", player.Color)
-			var userID string
 			userID, err = bot.pairPlayer(dgs, data)
 			updateStatus = true
 			return true, userID, dgs, err
 		case updated:
-			var userID string
 			userID, err = bot.pairPlayer(dgs, data)
 			if isAliveUpdated && dgs.GameData.GetPhase() == game.TASKS {
 				if sett.GetUnmuteDeadDuringTasks() || player.Action == game.EXILED {
