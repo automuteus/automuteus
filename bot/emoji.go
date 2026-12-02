@@ -40,11 +40,17 @@ func (e *Emoji) DownloadAndBase64Encode() string {
 	response, err := http.Get(url)
 	if err != nil {
 		log.Println(err)
+		return ""
 	}
 	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		log.Printf("downloading emoji %s: unexpected status %q", url, response.Status)
+		return ""
+	}
 	bytes, err := io.ReadAll(response.Body)
 	if err != nil {
 		log.Println(err)
+		return ""
 	}
 	encodedStr := base64.StdEncoding.EncodeToString(bytes)
 	return "data:image/png;base64," + encodedStr
@@ -92,6 +98,9 @@ func (bot *Bot) verifyEmojis(s *discordgo.Session, guildID string, alive bool, s
 		}
 		if add && !alreadyExists {
 			b64 := emoji.DownloadAndBase64Encode()
+			if b64 == "" {
+				continue
+			}
 			p := discordgo.EmojiParams{
 				Name:  emoji.Name,
 				Image: b64,
