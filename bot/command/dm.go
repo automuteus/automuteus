@@ -12,8 +12,8 @@ func DmResponse(sett *settings.GuildSettings) *discordgo.InteractionResponse {
 		Data: &discordgo.InteractionResponseData{
 			Content: sett.LocalizeMessage(&i18n.Message{
 				ID: "commands.dm",
-				Other: "Sorry, I don't respond to DMs. " +
-					"Please execute the command in a text channel instead.",
+				Other: "Use this command in a server text channel. " +
+					"In DMs, I can answer /help and /info.",
 			}),
 		},
 	}
