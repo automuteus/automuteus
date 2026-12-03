@@ -47,6 +47,12 @@ func ConnectCodeData(guildID, connCode string) string {
 	return "automuteus:discord:" + guildID + ":" + connCode
 }
 
+// NoGameLock guards a guild's game state requests that resolve to no game, such as a /new in a channel that has
+// none yet. Requests that resolve to a game lock that game's own key instead.
+func NoGameLock(guildID string) string {
+	return "automuteus:discord:" + guildID + ":nogame:lock"
+}
+
 func GuildCacheHash(guildID string) string {
 	return "automuteus:discord:" + guildID + ":cache"
 }

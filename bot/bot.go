@@ -305,7 +305,8 @@ func (bot *Bot) RefreshGameStateMessage(gsr GameStateRequest, sett *settings.Gui
 	// note, this checks the variables being set, not whether or not the actual Discord message still exists
 	gameExists := dgs.GameStateMsg.Exists()
 	if !gameExists {
-		return false // no-op; no active game to refresh
+		bot.store.SetDiscordGameState(nil, lock) // only releases the lock
+		return false                             // no-op; no active game to refresh
 	}
 
 	deleted := dgs.DeleteGameStateMsg(bot.discord, false) // delete the old message

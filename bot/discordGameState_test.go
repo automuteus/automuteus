@@ -4,11 +4,15 @@ import (
 	"encoding/json"
 	"os"
 	"reflect"
+	"strings"
 	"testing"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/automuteus/automuteus/v8/pkg/amongus"
 	"github.com/automuteus/automuteus/v8/pkg/game"
 	"github.com/automuteus/automuteus/v8/pkg/settings"
+	"github.com/bwmarrin/discordgo"
 )
 
 const gameStateFixturePath = "testdata/game_state_v8.json"
@@ -233,5 +237,71 @@ func TestGameState_ToEmojiEmbedFieldsSkipsUnknownColors(t *testing.T) {
 				t.Fatal("the player with an unknown color was listed")
 			}
 		}
+	}
+}
+
+// A game's players are keyed by name, so two of them can be recorded with one color, and in production some were. The
+// list used to count both and fill one slot, leaving a nil field at its end. Discord refuses a new status message
+// over that ("List item values of ModelType are required"), and the bot's own check silently dropped every edit.
+func TestGameState_ToEmojiEmbedFieldsWithASharedColorLeavesNoGaps(t *testing.T) {
+	dgs := NewDiscordGameState("123456789012345678")
+	dgs.GameData.PlayerData = map[string]amongus.PlayerData{
+		"alice":   {Name: "alice", Color: game.Red, IsAlive: true},
+		"alice-2": {Name: "alice-2", Color: game.Red, IsAlive: true},
+		"bob":     {Name: "bob", Color: game.Blue, IsAlive: true},
+		"carol":   {Name: "carol", Color: game.Green, IsAlive: true},
+	}
+
+	// Map order is random, so which of the two is listed differs between runs.
+	for i := 0; i < 20; i++ {
+		fields := dgs.ToEmojiEmbedFields(GlobalAlivenessEmojis, settings.MakeGuildSettings())
+		if len(fields) != 3 {
+			t.Fatalf("got %d fields, want one for each of the 3 colors in use", len(fields))
+		}
+		for n, field := range fields {
+			if field == nil {
+				t.Fatalf("field %d of %d is nil", n, len(fields))
+			}
+		}
+		if !ValidFields(&discordgo.MessageEmbed{Fields: fields}) {
+			t.Fatalf("fields would not be sent: %+v", fields)
+		}
+	}
+}
+
+// Discord refuses an embed with a field name over 256 characters ("Must be 256 or fewer in length"). A player's name
+// is the field name, and a modded game can report one of any length.
+func TestGameState_ToEmojiEmbedFieldsShortensOverlongNames(t *testing.T) {
+	for name, playerName := range map[string]string{
+		"ascii":             strings.Repeat("a", 300),
+		"two units a piece": strings.Repeat("\U0001F600", 200),
+		"mixed":             "a" + strings.Repeat("\U0001F600", 200),
+	} {
+		t.Run(name, func(t *testing.T) {
+			dgs := NewDiscordGameState("123456789012345678")
+			dgs.GameData.PlayerData = map[string]amongus.PlayerData{
+				playerName: {Name: playerName, Color: game.Red, IsAlive: true},
+			}
+
+			fields := dgs.ToEmojiEmbedFields(GlobalAlivenessEmojis, settings.MakeGuildSettings())
+
+			if len(fields) != 1 {
+				t.Fatalf("got %d fields, want 1", len(fields))
+			}
+			got := fields[0].Name
+			if units := len(utf16.Encode([]rune(got))); units > 256 {
+				t.Errorf("field name is %d characters as Discord counts them, want at most 256", units)
+			}
+			if got == "" || !utf8.ValidString(got) || !strings.HasPrefix(playerName, got) {
+				t.Errorf("field name %q is not a clean start of the player's name", got)
+			}
+		})
+	}
+
+	short := "alice"
+	dgs := NewDiscordGameState("123456789012345678")
+	dgs.GameData.PlayerData = map[string]amongus.PlayerData{short: {Name: short, Color: game.Red, IsAlive: true}}
+	if got := dgs.ToEmojiEmbedFields(GlobalAlivenessEmojis, settings.MakeGuildSettings())[0].Name; got != short {
+		t.Errorf("field name = %q, want an ordinary name left alone: %q", got, short)
 	}
 }

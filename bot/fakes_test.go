@@ -145,9 +145,15 @@ type fakeVoice struct {
 	err      error
 	// elapsed is how long every batch reports taking; each change is reported as applied by the primary bot.
 	elapsed time.Duration
+	// onModify, if set, runs while a batch is in flight: where a test looks at what else is true, or does what
+	// another handler would do, during the Discord call.
+	onModify func(req task.UserModifyRequest)
 }
 
 func (f *fakeVoice) ModifyUsers(_, _ string, req task.UserModifyRequest, l lock.Lock) (task.ModifyResult, error) {
+	if f.onModify != nil {
+		f.onModify(req)
+	}
 	f.mu.Lock()
 	f.requests = append(f.requests, req)
 	res := task.ModifyResult{Elapsed: f.elapsed}

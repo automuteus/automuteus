@@ -19,7 +19,7 @@ import (
 // These tests pin processPlayer's current behavior from the outside: a PlayerJob goes in through processJob, and the
 // tests assert only on the stored state, the voice requests, and the status message activity that result. They are
 // meant to keep passing unchanged while processPlayer is restructured to do its side effects after releasing the game
-// state lock; the one exception is the stale-refresh test, which pins a known bug.
+// state lock.
 
 const sentinelUserID = "99"
 
@@ -273,6 +273,79 @@ func TestProcessPlayer_UnmuteFailureReportsToStatusChannel(t *testing.T) {
 	}
 }
 
+// Unmuting a player who left is a Discord call: in production half of them took over 258ms, and one in a hundred over
+// six seconds, while the game's lock lasts 250ms. processPlayer used to make the call under that lock, with the leave
+// not yet saved, so the lock ran out on six of every ten.
+func TestProcessPlayer_LeaverUnmutedAfterGameSavedAndLockReleased(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		disconnected bool
+	}{{"left", false}, {"disconnected", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newPlayerScenario(t, game.TASKS, func(dgs *GameState) { addLinkedUser(dgs, "10", "alice", true, true, true) })
+			spy := &lockSpyStore{GameStateStore: s.deps.store}
+			s.bot.store = spy
+
+			unmutes, locksHeld, leaveSaved := 0, 0, false
+			s.deps.voice.onModify = func(req task.UserModifyRequest) {
+				if _, ok := findChange(req.Users, 10); !ok {
+					return
+				}
+				unmutes++
+				spy.mu.Lock()
+				locksHeld = spy.held
+				spy.mu.Unlock()
+				_, stillPlaying := s.state().GameData.PlayerData["alice"]
+				leaveSaved = !stillPlaying
+			}
+
+			s.send(game.Player{Action: game.LEFT, Name: "alice", Color: game.Red, Disconnected: tc.disconnected})
+
+			if unmutes != 1 {
+				t.Fatalf("the leaver was unmuted %d times, want once", unmutes)
+			}
+			if locksHeld != 0 {
+				t.Error("the leaver was unmuted with the game's lock held")
+			}
+			if !leaveSaved {
+				t.Error("the leaver was unmuted before the game was saved without them")
+			}
+		})
+	}
+}
+
+// What an expired lock costs: the next handler to take it reads the game as it was before the leave, and whatever it
+// saves is overwritten when processPlayer saves its own copy. Here that is someone linking themselves to a player.
+func TestProcessPlayer_ChangeSavedDuringLeaverUnmuteSurvives(t *testing.T) {
+	s := newPlayerScenario(t, game.LOBBY, func(dgs *GameState) {
+		addLinkedUser(dgs, "10", "alice", true, true, true)
+		addDiscordUser(dgs, "11", "someone_else")
+		dgs.GameData.PlayerData["bob"] = amongus.PlayerData{Color: game.Blue, Name: "bob", IsAlive: true}
+	})
+	s.deps.voice.onModify = func(req task.UserModifyRequest) {
+		if _, ok := findChange(req.Users, 10); !ok {
+			return
+		}
+		// the unmute has outlasted the lock, so this handler gets it
+		lock, dgs := s.bot.store.GetDiscordGameStateAndLock(s.gsr)
+		bob, _ := dgs.GameData.GetByName("bob")
+		if linked := dgs.AttemptPairingByUserIDs(bob, map[string]interface{}{"11": struct{}{}}); linked != "11" {
+			t.Errorf("linked %q to bob, want 11", linked)
+		}
+		s.bot.store.SetDiscordGameState(dgs, lock)
+	}
+
+	s.send(game.Player{Action: game.LEFT, Name: "alice", Color: game.Red})
+
+	st := s.state()
+	if got := st.UserData["11"].InGameName; got != "bob" {
+		t.Errorf("user 11 linked to %q, want bob: the link saved during the unmute was overwritten", got)
+	}
+	if _, ok := st.GameData.PlayerData["alice"]; ok {
+		t.Error("departed player's data was kept")
+	}
+}
+
 func TestProcessPlayer_Joined(t *testing.T) {
 	cases := []struct {
 		name string
@@ -407,10 +480,9 @@ func TestProcessPlayer_Updated(t *testing.T) {
 	}
 }
 
-// TestProcessPlayer_StaleStatusMessageRefresh pins a bug. When the status message is over an hour old, processPlayer
-// refreshes it while still holding the game state lock. The refresh deletes the old message and stores the new one's
-// ID, then processPlayer's own deferred write puts the deleted message's ID back. Moving the refresh after the lock
-// is released should flip the last two assertions.
+// A status message over an hour old is replaced with a new one. processPlayer used to do that while still holding the
+// game's lock: the replacement stored the new message's ID, then processPlayer's own write put the deleted message's
+// ID back, so every later player event replaced the message again.
 func TestProcessPlayer_StaleStatusMessageRefresh(t *testing.T) {
 	s := newPlayerScenario(t, game.LOBBY, func(dgs *GameState) {
 		dgs.GameStateMsg.CreationTimeUnix = time.Now().Add(-2 * time.Hour).Unix()
@@ -435,12 +507,28 @@ func TestProcessPlayer_StaleStatusMessageRefresh(t *testing.T) {
 	if _, ok := st.GameData.PlayerData["alice"]; !ok {
 		t.Error("joined player was lost")
 	}
-	// BUG: the stored message is the deleted one, not the replacement
-	if st.GameStateMsg.MessageID != s.msgID {
-		t.Errorf("stored status message = %q, want the deleted %q (pinned bug)", st.GameStateMsg.MessageID, s.msgID)
+	if st.GameStateMsg.MessageID != replacement.ID {
+		t.Errorf("stored status message = %q, want the replacement %q", st.GameStateMsg.MessageID, replacement.ID)
 	}
-	// BUG: so the next event sees an old message and refreshes again
-	if !st.shouldRefresh() {
-		t.Error("stored state no longer needs a refresh (pinned bug)")
+	if st.shouldRefresh() {
+		t.Error("the stored game still asks for its status message to be replaced")
 	}
+	if !hasField(replacement.Embeds[0].Fields, "alice") {
+		t.Error("the replacement does not list the player who just joined")
+	}
+
+	// the next event edits the replacement; it does not replace it again
+	s.send(game.Player{Action: game.JOINED, Name: "bob", Color: game.Blue})
+	if len(s.deps.discord.deleted) != 1 {
+		t.Errorf("deleted = %v after a second event, want only the first message", s.deps.discord.deleted)
+	}
+}
+
+func hasField(fields []*discordgo.MessageEmbedField, name string) bool {
+	for _, f := range fields {
+		if f != nil && f.Name == name {
+			return true
+		}
+	}
+	return false
 }

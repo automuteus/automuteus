@@ -7,6 +7,7 @@ import (
 	"github.com/bwmarrin/discordgo"
 	"github.com/nicksnyder/go-i18n/v2/i18n"
 	"log"
+	"unicode/utf16"
 )
 
 // GameState represents a full record of the entire current game's state. It is intended to be fully JSON-serializable,
@@ -86,9 +87,24 @@ func (dgs *GameState) checkCacheAndAddUser(g *discordgo.Guild, s DiscordClient, 
 	return user, true
 }
 
+// embedFieldNameMax is the longest name Discord accepts for an embed field.
+const embedFieldNameMax = 256
+
+// embedFieldName cuts a name down to what Discord accepts as an embed field's name; a longer one gets the whole
+// message refused. Length is counted in UTF-16 code units, the strictest way Discord could be counting it.
+func embedFieldName(name string) string {
+	units := 0
+	for i, r := range name {
+		units += utf16.RuneLen(r)
+		if units > embedFieldNameMax {
+			return name[:i]
+		}
+	}
+	return name
+}
+
 func (dgs *GameState) ToEmojiEmbedFields(emojis AlivenessEmojis, sett *settings.GuildSettings) []*discordgo.MessageEmbedField {
 	unsorted := make([]*discordgo.MessageEmbedField, 18)
-	num := 0
 
 	for _, player := range dgs.GameData.PlayerData {
 		// Role mods can add colors past the game's own, which have no emoji or slot here.
@@ -99,7 +115,7 @@ func (dgs *GameState) ToEmojiEmbedFields(emojis AlivenessEmojis, sett *settings.
 			if userData.IsLinkedTo(player) {
 				emoji := emojis[player.IsAlive][player.Color]
 				unsorted[player.Color] = &discordgo.MessageEmbedField{
-					Name:   player.Name,
+					Name:   embedFieldName(player.Name),
 					Value:  fmt.Sprintf("%s <@!%s>", emoji.FormatForInline(), userData.GetID()),
 					Inline: true,
 				}
@@ -110,7 +126,7 @@ func (dgs *GameState) ToEmojiEmbedFields(emojis AlivenessEmojis, sett *settings.
 		if unsorted[player.Color] == nil {
 			emoji := emojis[player.IsAlive][player.Color]
 			unsorted[player.Color] = &discordgo.MessageEmbedField{
-				Name: player.Name,
+				Name: embedFieldName(player.Name),
 				Value: fmt.Sprintf("%s **%s**", emoji.FormatForInline(), sett.LocalizeMessage(&i18n.Message{
 					ID:    "discordGameState.ToEmojiEmbedFields.Unlinked",
 					Other: "Unlinked",
@@ -118,19 +134,18 @@ func (dgs *GameState) ToEmojiEmbedFields(emojis AlivenessEmojis, sett *settings.
 				Inline: true,
 			}
 		}
-		num++
 	}
 
-	sorted := make([]*discordgo.MessageEmbedField, num)
-	num = 0
-	for i := 0; i < 18; i++ {
-		if unsorted[i] != nil {
-			sorted[num] = unsorted[i]
-			num++
+	// Sized by the colors in use, not the players: two players recorded with one color share a slot, and counting
+	// both left a nil field at the end of the list, which Discord refuses.
+	sorted := make([]*discordgo.MessageEmbedField, 0, len(unsorted))
+	for _, field := range unsorted {
+		if field != nil {
+			sorted = append(sorted, field)
 		}
 	}
 	// balance out the last row of embeds with an extra inline field
-	if num%3 == 2 {
+	if len(sorted)%3 == 2 {
 		sorted = append(sorted, &discordgo.MessageEmbedField{
 			Name:   "\u200b",
 			Value:  "\u200b",

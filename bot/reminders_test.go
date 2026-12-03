@@ -2,7 +2,10 @@ package bot
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -340,4 +343,63 @@ func hasSlowMuteField(embed *discordgo.MessageEmbed) bool {
 		}
 	}
 	return false
+}
+
+// emojisDiscordRejects marshals components the way they are sent, and returns where each emoji with neither a name
+// nor an ID sits. Discord refuses the whole message over one of those ("Invalid emoji"), and discordgo 0.27 sends one
+// for every button that has no emoji set.
+func emojisDiscordRejects(t *testing.T, components []discordgo.MessageComponent) []string {
+	t.Helper()
+	raw, err := json.Marshal(components)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sent interface{}
+	if err := json.Unmarshal(raw, &sent); err != nil {
+		t.Fatal(err)
+	}
+	var rejected []string
+	var walk func(path string, v interface{})
+	walk = func(path string, v interface{}) {
+		switch val := v.(type) {
+		case map[string]interface{}:
+			for key, child := range val {
+				if emoji, ok := child.(map[string]interface{}); ok && key == "emoji" {
+					if emoji["name"] == nil && emoji["id"] == nil {
+						rejected = append(rejected, path+".emoji")
+					}
+					continue
+				}
+				walk(path+"."+key, child)
+			}
+		case []interface{}:
+			for i, child := range val {
+				walk(fmt.Sprintf("%s.%d", path, i), child)
+			}
+		}
+	}
+	walk("components", sent)
+	sort.Strings(rejected)
+	return rejected
+}
+
+// In production Discord refused every status message that carried a reminder, edits and new messages alike, over
+// components.1.components.0.emoji: the dismiss button. The status message of a game with a reminder stopped updating,
+// and once it was an hour old and due to be replaced, it was deleted and never came back.
+func TestStatusComponents_ReminderButtonSendsNoEmptyEmoji(t *testing.T) {
+	for _, kind := range reminderKinds {
+		t.Run(string(kind), func(t *testing.T) {
+			dgs := NewDiscordGameState(scenarioGuild)
+			dgs.Reminder = &Reminder{Kind: kind}
+
+			components := dgs.statusComponents(settings.MakeGuildSettings())
+
+			if !hasDismissButton(components[1:]) {
+				t.Fatalf("no dismiss button under the status message: %+v", components)
+			}
+			if rejected := emojisDiscordRejects(t, components); len(rejected) != 0 {
+				t.Errorf("Discord rejects the status message for its empty emoji at %v", rejected)
+			}
+		})
+	}
 }
