@@ -116,10 +116,13 @@ func (bot *Bot) handleInteractionCreate(s *discordgo.Session, i *discordgo.Inter
 }
 
 func (bot *Bot) slashCommandHandler(s *discordgo.Session, i *discordgo.InteractionCreate, pending *rateLimitReservation) *discordgo.InteractionResponse {
-	if i.Member != nil && i.Member.User != nil {
-		if redis_common.IsUserBanned(bot.RedisInterface.client, i.Member.User.ID) {
-			return nil
-		}
+	// a DM interaction has no member, only the user; bans apply on both paths
+	sender := i.User
+	if sender == nil && i.Member != nil {
+		sender = i.Member.User
+	}
+	if sender != nil && redis_common.IsUserBanned(bot.RedisInterface.client, sender.ID) {
+		return nil
 	}
 
 	// lock this particular interaction message so no other shard tries to process it
@@ -131,16 +134,15 @@ func (bot *Bot) slashCommandHandler(s *discordgo.Session, i *discordgo.Interacti
 	defer bot.metrics.RecordDiscordRequests(server.MessageCreateDelete, 1)
 	defer interactionLock.Release(ctx)
 
+	// a DM interaction has no guild settings to load: help and info answer for real there, everything else is declined
+	if i.GuildID == "" || i.Member == nil || i.Member.User == nil {
+		return bot.dmInteractionResponse(i, pending)
+	}
+
 	sett, settingsErr := bot.StorageInterface.LoadGuildSettings(ctx, i.GuildID)
 	if settingsErr != nil {
 		log.Println(settingsErr)
 		return &discordgo.InteractionResponse{Type: discordgo.InteractionResponseChannelMessageWithSource, Data: &discordgo.InteractionResponseData{Content: "Unable to load guild settings. Please try again.", Flags: discordgo.MessageFlagsEphemeral}}
-	}
-
-	// TODO respond properly for commands that *can* be performed in DMs. Such as minimal stats queries, help, info, etc
-	// NOTE: difference between i.Member.User (Server/Guild chat) vs i.User (DMs)
-	if i.GuildID == "" || i.Member == nil || i.Member.User == nil {
-		return command.DmResponse(sett)
 	}
 
 	if redis_common.IsUserRateLimitedGeneral(bot.RedisInterface.client, i.Member.User.ID) {
@@ -527,6 +529,37 @@ func (bot *Bot) linkOrUnlinkAndRespond(dgs *GameState, userID, testValue string,
 		status := unlinkPlayer(dgs, userID)
 		return command.UnlinkResponse(status, userID, sett), status == command.UnlinkSuccess
 	}
+}
+
+// dmInteractionResponse answers the slash commands that work in DMs (help, info) and declines the rest.
+// Guild-bound interactions never reach this: the handler answers them with real guild settings.
+func (bot *Bot) dmInteractionResponse(i *discordgo.InteractionCreate, pending *rateLimitReservation) *discordgo.InteractionResponse {
+	// a DM has no guild, so the settings are the built-in defaults
+	sett := settings.MakeGuildSettings()
+
+	// a malformed interaction without any user has nothing to rate limit, just decline
+	if i.User == nil {
+		return command.DmResponse(sett)
+	}
+
+	if redis_common.IsUserRateLimitedGeneral(bot.RedisInterface.client, i.User.ID) {
+		banned := redis_common.IncrementRateLimitExceed(bot.RedisInterface.client, i.User.ID)
+		return softbanResponse(banned, sett)
+	}
+
+	if i.Type == discordgo.InteractionApplicationCommand {
+		switch i.ApplicationCommandData().Name {
+		case command.Help.Name:
+			pending.reserve(i.User.ID, command.Help.Name, redis_common.GlobalUserRateLimitDuration)
+			return command.HelpResponse(sett, i.ApplicationCommandData().Options)
+
+		case command.Info.Name:
+			pending.reserve(i.User.ID, command.Info.Name, redis_common.GlobalUserRateLimitDuration)
+			return command.InfoResponse(bot.getInfo(), i.GuildID, sett)
+		}
+	}
+
+	return command.DmResponse(sett)
 }
 
 func softbanResponse(banned bool, sett *settings.GuildSettings) *discordgo.InteractionResponse {
