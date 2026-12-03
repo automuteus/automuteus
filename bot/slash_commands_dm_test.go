@@ -72,8 +72,16 @@ func TestSlashCommand_DMOtherCommandDeclined(t *testing.T) {
 	pending := &rateLimitReservation{client: bot.RedisInterface.client}
 
 	resp := bot.slashCommandHandler(nil, dmCommandInteraction("3", command.New.Name, nil), pending)
-	if resp == nil || resp.Data == nil || !strings.Contains(resp.Data.Content, "don't respond to DMs") {
-		t.Fatalf("a game command in a DM should get the no-DMs response, got %+v", resp)
+	if resp == nil || resp.Data == nil {
+		t.Fatalf("a game command in a DM should still get a response, got %+v", resp)
+	}
+	if !strings.Contains(resp.Data.Content, "server text channel") {
+		t.Errorf("a game command in a DM should point to a server text channel, got %q", resp.Data.Content)
+	}
+	for _, cmd := range []string{"/help", "/info"} {
+		if !strings.Contains(resp.Data.Content, cmd) {
+			t.Errorf("DM response should mention %s, got %q", cmd, resp.Data.Content)
+		}
 	}
 }
 
